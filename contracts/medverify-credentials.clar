@@ -21,15 +21,16 @@
 (define-constant ERR-INVALID-CREDENTIAL-DATA (err u3007))
 (define-constant ERR-INSUFFICIENT-FUNDS (err u3008))
 (define-constant ERR-ZERO-ADDRESS-NOT-ALLOWED (err u3009))
-(define-constant ERR-INVALID-TITLE_HASH (err u3010))
-(define-constant ERR-INVALID-DESCRIPTION_HASH (err u3011))
+(define-constant ERR-INVALID-TITLE-HASH (err u3010))
+(define-constant ERR-INVALID-DESCRIPTION-HASH (err u3011))
 (define-constant ERR-CREDENTIAL-ALREADY-REVOKED (err u3012))
 (define-constant ERR-CREDENTIAL-NOT-REVOKED (err u3013))
 (define-constant ERR-CANNOT-UPDATE-ISSUED-CREDENTIAL (err u3014))
+(define-constant ERR-INVALID-TRANSFER (err u3015))
 
 ;; Fee settings
 (define-constant ISSUANCE-FEE-STX u1000000) ;; 1 STX token (1 STX = 1,000,000 uSTX)
-(define-constant ADMIN-ADDRESS tx-sender) ;; Placeholder for initial deployer or multi-sig
+(define-constant CONTRACT-OWNER tx-sender) ;; Initial deployer
 
 ;; Credential Statuses
 (define-constant CREDENTIAL-STATUS-ACTIVE u0)
@@ -40,12 +41,6 @@
 
 ;; Map: credential-issuers
 ;; Stores information about authorized credential issuers.
-;; Key: (issuer-address principal)
-;; Value: {
-;;   name: (string-ascii 256),  ;; Name of the issuing organization (e.g., "Medical Board of X")
-;;   website-hash: (string-ascii 256), ;; IPFS hash of issuer's official website/profile
-;;   registration-date: uint    ;; Timestamp of registration
-;; }
 (define-map credential-issuers principal {
   name: (string-ascii 256),
   website-hash: (string-ascii 256),
@@ -54,16 +49,6 @@
 
 ;; Map: medical-credentials
 ;; Stores metadata for each issued medical credential NFT.
-;; Key: (credential-id uint)
-;; Value: {
-;;   issuer: principal,                  ;; Address of the entity that issued this credential
-;;   holder: principal,                  ;; Address of the healthcare professional holding this credential
-;;   title-hash: (string-ascii 256),     ;; IPFS hash of the credential title/type (e.g., "Medical License")
-;;   description-hash: (string-ascii 256), ;; IPFS hash of detailed credential description/requirements
-;;   issue-date: uint,                   ;; Timestamp of issuance
-;;   expiration-date: uint,              ;; Timestamp of expiration (u0 if none)
-;;   status: uint                        ;; Current status (ACTIVE, REVOKED, EXPIRED)
-;; }
 (define-map medical-credentials uint {
   issuer: principal,
   holder: principal,
@@ -74,23 +59,24 @@
   status: uint
 })
 
-;; Map: credential-id-counter
-;; Generates unique IDs for new medical credentials.
-;; Value: (uint)
-(define-private-variable credential-id-counter uint u0)
+;; Unique ID counter for credentials
+(define-data-var credential-id-counter uint u0)
 
-;; Map: current-treasury-balance
-;; Stores the collected STX fees.
-(define-private-variable current-treasury-balance uint u0)
+;; Treasury balance
+(define-data-var current-treasury-balance uint u0)
 
 ;; --- Private Helper Functions ---
 
-(define-private fun is-credential-issuer (address principal)
-  (map-contains? credential-issuers address)
+(define-private (is-credential-issuer (address principal))
+  (is-some (map-get? credential-issuers address))
 )
 
-(define-private fun is-contract-owner ()
-  (is-eq tx-sender ADMIN-ADDRESS)
+(define-private (is-contract-owner)
+  (is-eq tx-sender CONTRACT-OWNER)
+)
+
+(define-private (is-valid-string (str (string-ascii 256)))
+  (> (len str) u0)
 )
 
 ;; --- Public Functions (Issuer and Admin) ---
@@ -101,18 +87,17 @@
 ;; @param website-hash (string-ascii 256) - IPFS hash of the issuer's official website/profile.
 ;; @param current-timestamp uint - Current timestamp.
 ;; @returns (response bool uint) - OK true if registered, or an error.
-(define-public fun register-issuer (
-  issuer-address principal,
-  name (string-ascii 256),
-  website-hash (string-ascii 256),
-  current-timestamp uint
-))
+(define-public (register-issuer 
+  (issuer-address principal)
+  (name (string-ascii 256))
+  (website-hash (string-ascii 256))
+  (current-timestamp uint))
   (begin
     (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
     (asserts! (not (is-eq issuer-address (as-contract tx-sender))) ERR-ZERO-ADDRESS-NOT-ALLOWED)
-    (asserts! (not (map-contains? credential-issuers issuer-address)) ERR-ISSUER-ALREADY-REGISTERED)
-    (asserts! (not (is-eq name "")) ERR-INVALID-ISSUER)
-    (asserts! (not (is-eq website-hash "")) ERR-INVALID-ISSUER)
+    (asserts! (is-none (map-get? credential-issuers issuer-address)) ERR-ISSUER-ALREADY-REGISTERED)
+    (asserts! (is-valid-string name) ERR-INVALID-ISSUER)
+    (asserts! (is-valid-string website-hash) ERR-INVALID-ISSUER)
 
     (map-set credential-issuers issuer-address {
       name: name,
@@ -126,10 +111,10 @@
 ;; @desc Removes a credential issuer. Only the contract owner can remove.
 ;; @param issuer-address principal - The address of the issuer to remove.
 ;; @returns (response bool uint) - OK true if removed, or an error.
-(define-public fun remove-issuer (issuer-address principal))
+(define-public (remove-issuer (issuer-address principal))
   (begin
     (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
-    (asserts! (map-contains? credential-issuers issuer-address) ERR-ISSUER-NOT-REGISTERED)
+    (asserts! (is-some (map-get? credential-issuers issuer-address)) ERR-ISSUER-NOT-REGISTERED)
 
     (map-delete credential-issuers issuer-address)
     (ok true)
@@ -144,50 +129,54 @@
 ;; @param expiration-date uint - Expiration timestamp (u0 if none).
 ;; @param current-timestamp uint - Current timestamp.
 ;; @returns (response uint uint) - OK with the new credential ID, or an error.
-(define-public fun issue-credential (
-  holder-address principal,
-  title-hash (string-ascii 256),
-  description-hash (string-ascii 256),
-  expiration-date uint,
-  current-timestamp uint
-))
-  (begin
+(define-public (issue-credential 
+  (holder-address principal)
+  (title-hash (string-ascii 256))
+  (description-hash (string-ascii 256))
+  (expiration-date uint)
+  (current-timestamp uint))
+  (let
+    (
+      (new-credential-id (+ (var-get credential-id-counter) u1))
+    )
     (asserts! (is-credential-issuer tx-sender) ERR-NOT-AUTHORIZED)
     (asserts! (not (is-eq holder-address (as-contract tx-sender))) ERR-ZERO-ADDRESS-NOT-ALLOWED)
-    (asserts! (not (is-eq title-hash "")) ERR-INVALID-TITLE_HASH)
-    (asserts! (not (is-eq description-hash "")) ERR-INVALID-DESCRIPTION_HASH)
+    (asserts! (is-valid-string title-hash) ERR-INVALID-TITLE-HASH)
+    (asserts! (is-valid-string description-hash) ERR-INVALID-DESCRIPTION-HASH)
     (asserts! (>= (stx-get-balance tx-sender) ISSUANCE-FEE-STX) ERR-INSUFFICIENT-FUNDS)
 
-    (var-set credential-id-counter (+ (var-get credential-id-counter) u1))
-    (let ((new-credential-id (var-get credential-id-counter)))
-      ;; Transfer issuance fee to treasury
-      (try! (stx-transfer-from tx-sender ADMIN-ADDRESS ISSUANCE-FEE-STX))
-      (var-set current-treasury-balance (+ (var-get current-treasury-balance) ISSUANCE-FEE-STX))
+    ;; Transfer issuance fee to contract
+    (try! (stx-transfer? ISSUANCE-FEE-STX tx-sender (as-contract tx-sender)))
+    (var-set current-treasury-balance (+ (var-get current-treasury-balance) ISSUANCE-FEE-STX))
 
-      ;; Mint the NFT
-      (nft-mint medical-credential new-credential-id holder-address)
+    ;; Mint the NFT
+    (try! (nft-mint? medical-credential new-credential-id holder-address))
 
-      ;; Store credential metadata
-      (map-set medical-credentials new-credential-id {
-        issuer: tx-sender,
-        holder: holder-address,
-        title-hash: title-hash,
-        description-hash: description-hash,
-        issue-date: current-timestamp,
-        expiration-date: expiration-date,
-        status: CREDENTIAL-STATUS-ACTIVE
-      })
-      (ok new-credential-id)
-    )
+    ;; Store credential metadata
+    (map-set medical-credentials new-credential-id {
+      issuer: tx-sender,
+      holder: holder-address,
+      title-hash: title-hash,
+      description-hash: description-hash,
+      issue-date: current-timestamp,
+      expiration-date: expiration-date,
+      status: CREDENTIAL-STATUS-ACTIVE
+    })
+
+    ;; Update counter
+    (var-set credential-id-counter new-credential-id)
+    (ok new-credential-id)
   )
 )
 
 ;; @desc Revokes an active medical credential. Only the original issuer can revoke.
 ;; @param credential-id uint - The ID of the credential to revoke.
 ;; @returns (response bool uint) - OK true if revoked, or an error.
-(define-public fun revoke-credential (credential-id uint))
+(define-public (revoke-credential (credential-id uint))
   (let
-    ((credential-info (unwrap! (map-get? medical-credentials credential-id) ERR-CREDENTIAL-NOT-FOUND)))
+    (
+      (credential-info (unwrap! (map-get? medical-credentials credential-id) ERR-CREDENTIAL-NOT-FOUND))
+    )
     (asserts! (is-eq (get issuer credential-info) tx-sender) ERR-NOT-AUTHORIZED)
     (asserts! (is-eq (get status credential-info) CREDENTIAL-STATUS-ACTIVE) ERR-CREDENTIAL-ALREADY-REVOKED)
 
@@ -201,13 +190,13 @@
 ;; @desc Withdraws funds from the contract treasury. Only the contract owner.
 ;; @param amount uint - The amount of STX to withdraw.
 ;; @returns (response bool uint) - OK true if withdrawal successful, or an error.
-(define-public fun withdraw-fees (amount uint))
+(define-public (withdraw-fees (amount uint))
   (begin
     (asserts! (is-contract-owner) ERR-NOT-AUTHORIZED)
     (asserts! (>= (var-get current-treasury-balance) amount) ERR-INSUFFICIENT-FUNDS)
 
     (var-set current-treasury-balance (- (var-get current-treasury-balance) amount))
-    (try! (stx-transfer-to ADMIN-ADDRESS amount))
+    (try! (as-contract (stx-transfer? amount tx-sender CONTRACT-OWNER)))
     (ok true)
   )
 )
@@ -216,25 +205,18 @@
 
 ;; @desc Transfers ownership of a medical credential NFT.
 ;; Note: This transfers the NFT, but the metadata still reflects the original holder/issuer.
-;; Practical use cases might restrict this or require re-issuance.
-;; For a DApp like MedVerify, transfer is often restricted to maintain integrity of who earned it.
-;; A more robust system might require the holder to burn and issuer to re-issue,
-;; or disallow direct transfer for "personal" credentials.
-;; For competition purposes, NFT transfer function is included but its real-world
-;; application here needs careful consideration.
 ;; @param credential-id uint - The ID of the credential to transfer.
 ;; @param sender principal - The current owner of the NFT.
 ;; @param recipient principal - The new owner of the NFT.
 ;; @returns (response bool uint) - OK true if transferred, or an error.
-(define-public fun transfer (credential-id uint) (sender principal) (recipient principal))
+(define-public (transfer 
+  (credential-id uint) 
+  (sender principal) 
+  (recipient principal))
   (begin
     (asserts! (is-eq tx-sender sender) ERR-NOT-AUTHORIZED)
-    (nft-transfer? medical-credential credential-id sender recipient)
-    ;; Note: The holder field in 'medical-credentials' map is NOT updated here.
-    ;; This design choice emphasizes that the 'holder' in the metadata is who *earned* it,
-    ;; not necessarily who *currently owns* the NFT if transfer is allowed.
-    ;; For medical credentials, typically transfer of earned qualifications is not desired.
-    ;; A more realistic approach might be to disallow transfer, or only allow burning.
+    (asserts! (not (is-eq recipient (as-contract tx-sender))) ERR-INVALID-TRANSFER)
+    (try! (nft-transfer? medical-credential credential-id sender recipient))
     (ok true)
   )
 )
@@ -243,40 +225,58 @@
 
 ;; @desc Retrieves information about a registered issuer.
 ;; @param issuer-address principal - The address of the issuer.
-;; @returns (response (tuple (name (string-ascii 256)) (website-hash (string-ascii 256)) (registration-date uint)) uint)
-(define-read-only fun get-issuer-info (issuer-address principal)
-  (ok (unwrap! (map-get? credential-issuers issuer-address) ERR-ISSUER-NOT-REGISTERED))
+;; @returns (response (optional {name: (string-ascii 256), website-hash: (string-ascii 256), registration-date: uint}) uint)
+(define-read-only (get-issuer-info (issuer-address principal))
+  (ok (map-get? credential-issuers issuer-address))
 )
 
 ;; @desc Retrieves metadata for a specific medical credential.
 ;; @param credential-id uint - The ID of the credential.
-;; @returns (response (tuple (issuer principal) (holder principal) (title-hash (string-ascii 256)) (description-hash (string-ascii 256)) (issue-date uint) (expiration-date uint) (status uint)) uint)
-(define-read-only fun get-credential-metadata (credential-id uint)
-  (ok (unwrap! (map-get? medical-credentials credential-id) ERR-CREDENTIAL-NOT-FOUND))
+;; @returns (response (optional {...}) uint)
+(define-read-only (get-credential-metadata (credential-id uint))
+  (ok (map-get? medical-credentials credential-id))
 )
 
 ;; @desc Retrieves the owner of a medical credential NFT.
 ;; @param credential-id uint - The ID of the credential.
 ;; @returns (response (optional principal) uint) - OK with the owner address, or an error.
-(define-read-only fun get-owner (credential-id uint)
+(define-read-only (get-owner (credential-id uint))
   (ok (nft-get-owner? medical-credential credential-id))
 )
 
 ;; @desc Checks if an address is a registered issuer.
 ;; @param address principal - The address to check.
 ;; @returns (response bool uint)
-(define-read-only fun is-registered-issuer (address principal)
+(define-read-only (is-registered-issuer (address principal))
   (ok (is-credential-issuer address))
 )
 
 ;; @desc Retrieves the current credential ID counter.
 ;; @returns (response uint uint)
-(define-read-only fun get-credential-id-counter ())
+(define-read-only (get-credential-id-counter)
   (ok (var-get credential-id-counter))
 )
 
 ;; @desc Retrieves the current balance of the contract treasury.
 ;; @returns (response uint uint)
-(define-read-only fun get-treasury-balance ())
+(define-read-only (get-treasury-balance)
   (ok (var-get current-treasury-balance))
+)
+
+;; @desc Verifies if a credential is currently valid (active and not expired).
+;; @param credential-id uint - The ID of the credential to verify.
+;; @param current-timestamp uint - Current timestamp for expiration check.
+;; @returns (response bool uint)
+(define-read-only (verify-credential (credential-id uint) (current-timestamp uint))
+  (match (map-get? medical-credentials credential-id)
+    credential-info
+      (ok (and 
+        (is-eq (get status credential-info) CREDENTIAL-STATUS-ACTIVE)
+        (or 
+          (is-eq (get expiration-date credential-info) u0)
+          (>= (get expiration-date credential-info) current-timestamp)
+        )
+      ))
+    (ok false)
+  )
 )
